@@ -104,13 +104,33 @@ export default {
 
     let remote = null;
     let writer = null;
-    let first = true;
+    let  chain=Promise.resolve();// VLESS early data (0-RTT): clients with ?ed=2048 send the first packet
+// base64url-encoded in Sec-WebSocket-Protocol instead of as the first
+// WebSocket message. Decode it so fetch() can parseHeader() it first;
+// otherwise the next message is mistaken for the header and closed 1008.
+function decodeEarlyData(value) {
+  if (!value) return null;
+  try {
+    const token = value.split(',')[0].trim();
+    if (!token) return null;
+    const base64 = token.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
 
-    server.addEventListener('message', async (event) => {
+
+    let first = true;
+    const  handleMessage=async(data)=>{
       try {
         if (first) {
           first = false;
-          const parsed = parseHeader(event.data, uuid);
+          const parsed = parseHeader(data, uuid);
           if (!parsed) { server.close(1008, 'bad header or uuid'); return; }
           remote = await openStream(parsed.host, parsed.port, env);
           writer = remote.writable.getWriter();
@@ -122,11 +142,16 @@ export default {
             write(chunk) { server.send(chunk); },
           })).catch(() => { try { server.close(); } catch {} });
         } else if (writer) {
-          await writer.write(new Uint8Array(event.data));
+          await writer.write(new Uint8Array(data));
         }
       } catch (err) {
         try { server.close(1011, 'relay error'); } catch {}
       }
+    };
+    const  earlyData=decodeEarlyData(request.headers.get('Sec-WebSocket-Protocol'));
+    if(earlyData?.length)chain=chain.then(()=>handleMessage(earlyData));
+    server.addEventListener('message',(event)=>{
+      chain=chain.then(()=>handleMessage(event.data));
     });
 
     server.addEventListener('close', async () => {
